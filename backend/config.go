@@ -28,6 +28,10 @@ type Config struct {
 type PresenceConfig struct {
 	Devices             []PresenceDevice `yaml:"devices"`
 	NotHomeDelaySeconds int              `yaml:"not_home_delay_seconds"`
+	// How long an interface may stay silent before it is ignored.
+	StationTimeoutSeconds int `yaml:"station_timeout_seconds"`
+	// How often unchanged states are sent again.
+	RepublishIntervalSeconds int `yaml:"republish_interval_seconds"`
 }
 
 type PresenceDevice struct {
@@ -57,11 +61,21 @@ func LoadConfig(path string) (*Config, error) {
 	if c.PollInterval == 0 {
 		c.PollInterval = 15
 	}
-	if c.Presence.NotHomeDelaySeconds < 0 {
-		return nil, fmt.Errorf("presence.not_home_delay_seconds must not be negative")
-	}
-	if c.Presence.NotHomeDelaySeconds == 0 {
-		c.Presence.NotHomeDelaySeconds = 30
+	for _, option := range []struct {
+		name         string
+		value        *int
+		defaultValue int
+	}{
+		{"not_home_delay_seconds", &c.Presence.NotHomeDelaySeconds, 30},
+		{"station_timeout_seconds", &c.Presence.StationTimeoutSeconds, 300},
+		{"republish_interval_seconds", &c.Presence.RepublishIntervalSeconds, 60},
+	} {
+		if *option.value < 0 {
+			return nil, fmt.Errorf("presence.%s must not be negative", option.name)
+		}
+		if *option.value == 0 {
+			*option.value = option.defaultValue
+		}
 	}
 	if len(c.Presence.Devices) > 0 && strings.TrimSpace(c.MQTT.Broker) == "" {
 		return nil, fmt.Errorf("mqtt.broker is required when presence.devices are configured")

@@ -138,12 +138,26 @@ discovery. All tracked entities share one Home Assistant device named
 The `mqtt.discovery_id_prefix` setting is independent from `mqtt.client_id` and
 defaults to `openwrt_ap_dashboard`. Keep it stable after setup so Home Assistant
 continues to recognize the same device and entities.
-Presence is based on association with any configured station; a
-station is only considered absent after a successful poll of all its configured
-wireless interfaces. A device must remain absent for
-`presence.not_home_delay_seconds` before `not_home` is published (default: 30
-seconds); `home` is published immediately. MQTT is optional when no presence
+
+Presence is based on association with any configured wireless interface:
+
+- `home` is published as soon as one interface lists the device.
+- `not_home` is published once every reachable interface has confirmed, at least
+  `presence.not_home_delay_seconds` after the last sighting, that the device is gone.
+- An interface that has not answered for `presence.station_timeout_seconds` is
+  ignored until it answers again. Until then its last result still counts, so
+  `not_home` can be delayed by that time when an access point fails.
+- When no interface answers at all, the last state is kept.
+
+The current state is sent again every `presence.republish_interval_seconds`, and
+together with the discovery data after every reconnect to the broker. Repeating
+an unchanged state adds no history entries in Home Assistant. The dashboard also
+starts and keeps running while the broker is unavailable. MQTT is optional when
+no presence devices are configured. Station IDs must be unique when presence
 devices are configured.
+
+`stations.yaml` is only read at startup. `docker compose up -d` does not notice
+changes to it, so run `docker compose restart` after editing the file.
 
 ### 3. Docker Setup
 
@@ -233,6 +247,8 @@ Tests and checks: `npm test` (single run), `npm run test:watch`, `npm run lint`,
 - **name**: Display name in the dashboard
 - **presence.devices**: Devices to track, each with a Home Assistant display name and MAC address
 - **presence.not_home_delay_seconds**: How many seconds a device must remain absent before publishing `not_home`. Default: 30
+- **presence.station_timeout_seconds**: How many seconds an interface may stay unreachable before presence detection ignores it. Default: 300, at least three poll intervals
+- **presence.republish_interval_seconds**: How often (in seconds) the current state is sent again. Default: 60
 - **mqtt.broker**: MQTT broker URL (required when presence devices are configured)
 - **mqtt.username/password**: Optional broker credentials
 - **mqtt.client_id**: MQTT client ID. Default: `openwrt-ap-dashboard`
@@ -296,6 +312,10 @@ If you need to change this, update `docker-compose.yml`.
 - Verify `stations.yaml` has correct IPs, usernames, passwords
 - Test ubus manually: `curl -X POST http://192.168.1.1:80/ubus -d '{"jsonrpc":"2.0","method":"call","params":["00000000000000000000000000000000","session","login",{"username":"user","password":"your-pwd"}],"id":1}'`
 - Check firewall rules and ubus port accessibility
+
+### Home Assistant shows the wrong presence state
+- Check logs for `[presence]` and `poll ... failed` messages: `docker logs openwrt-dash`
+- After editing `stations.yaml`, restart the container: `docker compose restart`
 
 ### Docker container won't start
 - Ensure `network_mode: host` is set

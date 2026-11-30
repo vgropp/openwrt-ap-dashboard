@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"time"
 )
 
 var stationMap = make(map[string]*StationConfig)
@@ -23,15 +24,11 @@ func main() {
 		stationMap[st.ID] = st
 	}
 
-	stationIDs := make([]string, 0, len(cfg.Stations))
-	for _, station := range cfg.Stations {
-		stationIDs = append(stationIDs, station.ID)
-	}
-	presence, err := NewPresenceTracker(cfg.MQTT, cfg.Presence, stationIDs)
+	presence, err := NewPresenceTracker(cfg.MQTT, cfg.Presence, cfg.Stations, time.Duration(cfg.PollInterval)*time.Second)
 	if err != nil {
 		log.Fatalf("configure presence: %v", err)
 	}
-	defer presence.Close()
+	go presence.Run()
 
 	startPollers(cfg, presence)
 

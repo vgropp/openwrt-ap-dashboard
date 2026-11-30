@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -70,6 +71,19 @@ var (
 	store = NewStore()
 )
 
+// failureLog logs a problem when it starts and when it ends, not on every poll.
+type failureLog map[string]bool
+
+func (failing failureLog) report(what string, err error) {
+	switch {
+	case err != nil && !failing[what]:
+		log.Printf("%s failed: %v", what, err)
+	case err == nil && failing[what]:
+		log.Printf("%s recovered", what)
+	}
+	failing[what] = err != nil
+}
+
 func startPollers(cfg *Config, presence *PresenceTracker) {
 	resolver := NewResolver(1 * time.Hour)
 
@@ -79,10 +93,9 @@ func startPollers(cfg *Config, presence *PresenceTracker) {
 		stationMap[st.ID] = &st
 		go func() {
 			interval := time.Duration(cfg.PollInterval) * time.Second
+			failures := make(failureLog)
 			for {
-				if err := pollStation(st, resolver, presence); err != nil {
-					log.Printf("poll %s error: %v", st.ID, err)
-				}
+				failures.report("poll "+st.ID, pollStation(st, resolver, presence, failures))
 				notifyClientsUpdate()
 				time.Sleep(interval)
 			}
@@ -101,7 +114,7 @@ func DeviceToString(mac string, d KnownDevice) string {
 	return fmt.Sprintf("%s [%s] %s", ip, mac, d.Name)
 }
 
-func pollStation(st StationConfig, resolver *Resolver, presence *PresenceTracker) error {
+func pollStation(st StationConfig, resolver *Resolver, presence *PresenceTracker, failures failureLog) error {
 	client := &UbusClient{
 		Host:     st.Host,
 		Username: st.Username,
@@ -111,6 +124,36 @@ func pollStation(st StationConfig, resolver *Resolver, presence *PresenceTracker
 	if err != nil {
 		return err
 	}
+	// Associations first: the lookups below can be slow and are only for display.
+	associated := make(map[string][]Client, len(st.Ifaces))
+	seenAt := time.Now()
+	retriedLogin := false
+	for _, iface := range st.Ifaces {
+		clients, err := fetchAssocList(st, token, iface)
+		if err != nil && !retriedLogin {
+			// retry with a new login, once per poll
+			retriedLogin = true
+			newToken, _, loginErr := client.ubusLogin()
+			if loginErr != nil {
+				err = loginErr
+			} else {
+				token = newToken
+				clients, err = fetchAssocList(st, token, iface)
+			}
+		}
+		failures.report("poll "+st.ID+" "+iface, err)
+		if err != nil {
+			continue
+		}
+		associated[iface] = clients
+
+		macs := make([]string, 0, len(clients))
+		for _, c := range clients {
+			macs = append(macs, c.Mac)
+		}
+		presence.Observe(st.ID, iface, macs)
+	}
+
 	// HostHints for MAC→IP Mapping
 	devices := make(map[string]KnownDevice)
 	arp, err := resolver.GetARP(st, token)
@@ -122,7 +165,8 @@ func pollStation(st StationConfig, resolver *Resolver, presence *PresenceTracker
 			deviceBytes, _ := json.Marshal(v)
 			var d KnownDevice
 			if err := json.Unmarshal(deviceBytes, &d); err != nil {
-				panic(err)
+				log.Printf("ignoring malformed host hint from %s: %v", st.ID, err)
+				continue
 			}
 			if d.Name == "" {
 				for _, ip := range d.IPAddrs {
@@ -145,35 +189,9 @@ func pollStation(st StationConfig, resolver *Resolver, presence *PresenceTracker
 			devices[mac] = d
 		}
 	}
-	currentMACs := make([]string, 0)
-	allInterfacesPolled := true
 	for _, iface := range st.Ifaces {
-		parsed, err := ubusCallHostDevices(st, token, "iwinfo", "assoclist", map[string]string{"device": iface})
-		if err != nil {
-			// retry mit neuem Login
-			token, _, err = client.ubusLogin()
-			if err != nil {
-				allInterfacesPolled = false
-				continue
-			}
-			parsed, err = ubusCallHostDevices(st, token, "iwinfo", "assoclist", map[string]string{"device": iface})
-			if err != nil {
-				allInterfacesPolled = false
-				continue
-			}
-		}
-		var resultsWrapper struct {
-			Results []Client `json:"results"`
-		}
-		parsedBytes, _ := json.Marshal(parsed)
-		err = json.Unmarshal(parsedBytes, &resultsWrapper)
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		for _, c := range resultsWrapper.Results {
-			currentMACs = append(currentMACs, c.Mac)
-			c.LastSeen = time.Now()
+		for _, c := range associated[iface] {
+			c.LastSeen = seenAt
 			c.DeviceInfo = devices[c.Mac]
 			if c.DeviceInfo.IPAddrs == nil {
 				c.DeviceInfo.IPAddrs = []string{}
@@ -188,12 +206,41 @@ func pollStation(st StationConfig, resolver *Resolver, presence *PresenceTracker
 			store.Upsert(c)
 		}
 	}
-	if allInterfacesPolled {
-		if err := presence.UpdateStation(st.ID, currentMACs); err != nil {
-			log.Printf("presence update for station %s failed: %v", st.ID, err)
+	return nil
+}
+
+func fetchAssocList(st StationConfig, token, iface string) ([]Client, error) {
+	parsed, err := ubusCallHostDevices(st, token, "iwinfo", "assoclist", map[string]string{"device": iface})
+	if err != nil {
+		return nil, err
+	}
+	return parseAssocList(parsed)
+}
+
+// parseAssocList rejects a reply that does not list every client, so that it is
+// not mistaken for absent clients. Other fields are for display: a value of an
+// unexpected type is skipped.
+func parseAssocList(reply map[string]interface{}) ([]Client, error) {
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		return nil, fmt.Errorf("encode assoclist: %w", err)
+	}
+	var wrapper struct {
+		Results []Client `json:"results"`
+	}
+	var typeErr *json.UnmarshalTypeError
+	if err := json.Unmarshal(raw, &wrapper); err != nil && !errors.As(err, &typeErr) {
+		return nil, fmt.Errorf("invalid assoclist: %w", err)
+	}
+	if wrapper.Results == nil {
+		return nil, fmt.Errorf("invalid assoclist: no results")
+	}
+	for _, c := range wrapper.Results {
+		if _, err := normalizeMAC(c.Mac); err != nil {
+			return nil, fmt.Errorf("invalid assoclist: %w", err)
 		}
 	}
-	return nil
+	return wrapper.Results, nil
 }
 
 func formatStationURL(host string) string {

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/mux"
@@ -115,7 +119,12 @@ func disconnectHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	obj := "hostapd." + cl.Iface
 	params := map[string]interface{}{"addr": cl.Mac, "reason": 5, "deauth": true}
-	if _, err := ubusCallHost(*st, token, obj, "del_client", params); err != nil {
+	code, err := ubusCallHost(*st, token, obj, "del_client", params)
+	if err == nil && code != 0 {
+		// ubus reports a refusal, such as 6 for missing permissions, in the result
+		err = fmt.Errorf("ubus status %v", code)
+	}
+	if err != nil {
 		log.Printf("del_client failed for %s on %s: %v", cl.Mac, st.ID, err)
 		writeError(w, "disconnect failed", http.StatusBadGateway)
 		return
@@ -135,19 +144,38 @@ func findStationByID(id string) *StationConfig {
 	return nil
 }
 
-// readOnlyRouter serves only the client list, for other containers or tools
-// that read it (e.g. on Docker's bridge). Disconnecting clients and the UI stay
-// on the main listener, which can sit behind a proxy with a login.
-func readOnlyRouter() *mux.Router {
+// clientRouter serves other containers or tools that read the client list (e.g. on
+// Docker's bridge). It is read-only unless a token is set: then a caller with that
+// token can also disconnect clients. The UI and the API without a token stay on the
+// main listener, which can sit behind a proxy with a login.
+func clientRouter(token string) *mux.Router {
 	r := mux.NewRouter()
 	r.HandleFunc("/api/clients", listClientsHandler).Methods("GET")
+	if token != "" {
+		r.HandleFunc("/api/clients/{mac}/disconnect", requireToken(token, disconnectHandler)).Methods("POST")
+	}
 	return r
 }
 
-func startReadOnlyHTTP(addr string) {
-	log.Printf("backend: read-only API listening on %s", addr)
-	if err := http.ListenAndServe(addr, readOnlyRouter()); err != nil {
-		log.Fatalf("read-only http server failed: %v", err)
+// requireToken lets only requests with "Authorization: Bearer <token>" through.
+func requireToken(token string, next http.HandlerFunc) http.HandlerFunc {
+	want := sha256.Sum256([]byte(token))
+	return func(w http.ResponseWriter, r *http.Request) {
+		scheme, given, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		got := sha256.Sum256([]byte(given))
+		if !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, "valid token required", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func startClientHTTP(addr, token string) {
+	log.Printf("backend: client API listening on %s (disconnect with token: %t)", addr, token != "")
+	if err := http.ListenAndServe(addr, clientRouter(token)); err != nil {
+		log.Fatalf("client API http server failed: %v", err)
 	}
 }
 

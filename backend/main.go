@@ -36,15 +36,24 @@ func main() {
 	if port == "" {
 		port = "8189"
 	}
-	// BACKEND_READONLY_HOST adds a second listener with only GET /api/clients,
-	// e.g. on Docker's bridge for other containers, while the full API stays
-	// on BACKEND_HOST. Its port is BACKEND_READONLY_PORT (default: BACKEND_PORT).
-	if roHost := os.Getenv("BACKEND_READONLY_HOST"); roHost != "" {
+	// BACKEND_READONLY_HOST adds a second listener, e.g. on Docker's bridge for other
+	// containers, while the full API stays on BACKEND_HOST. It has only GET
+	// /api/clients, unless BACKEND_API_TOKEN is set: then callers with that token can
+	// also disconnect clients. Its port is BACKEND_READONLY_PORT (default: BACKEND_PORT).
+	token, err := apiToken(os.Getenv)
+	if err != nil {
+		log.Fatalf("api token: %v", err)
+	}
+	roHost := os.Getenv("BACKEND_READONLY_HOST")
+	if token != "" && roHost == "" {
+		log.Fatal("BACKEND_API_TOKEN only applies to the listener of BACKEND_READONLY_HOST, which is not set")
+	}
+	if roHost != "" {
 		roPort := os.Getenv("BACKEND_READONLY_PORT")
 		if roPort == "" {
 			roPort = port
 		}
-		go startReadOnlyHTTP(net.JoinHostPort(roHost, roPort))
+		go startClientHTTP(net.JoinHostPort(roHost, roPort), token)
 	}
 
 	// BACKEND_HOST limits the listener to one address, e.g. 127.0.0.1 behind a

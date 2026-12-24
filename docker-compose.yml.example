@@ -11,6 +11,9 @@ services:
       # e.g. on Docker's bridge for other containers; port BACKEND_READONLY_PORT,
       # default BACKEND_PORT
       # - BACKEND_READONLY_HOST=172.17.0.1
+      # Optional: callers of the second listener with this token may also
+      # disconnect clients (or BACKEND_API_TOKEN_FILE)
+      # - BACKEND_API_TOKEN=
     dns:
       - <optional-dns-for-reverse-lookup>
     ports:

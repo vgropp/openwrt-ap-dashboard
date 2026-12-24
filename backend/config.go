@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -92,4 +93,31 @@ func LoadConfig(path string) (*Config, error) {
 		}
 	}
 	return &c, nil
+}
+
+const minTokenLength = 16
+
+// apiToken reads BACKEND_API_TOKEN, or the file BACKEND_API_TOKEN_FILE names. A
+// setting that yields no usable token is an error, so that a broken secret does not
+// go unnoticed.
+func apiToken(getenv func(string) string) (string, error) {
+	token, file := getenv("BACKEND_API_TOKEN"), getenv("BACKEND_API_TOKEN_FILE")
+	if token == "" && file == "" {
+		return "", nil
+	}
+	if token != "" && file != "" {
+		return "", errors.New("set BACKEND_API_TOKEN or BACKEND_API_TOKEN_FILE, not both")
+	}
+	if file != "" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("BACKEND_API_TOKEN_FILE: %w", err)
+		}
+		token = string(data)
+	}
+	token = strings.TrimSpace(token)
+	if len(token) < minTokenLength {
+		return "", fmt.Errorf("the token needs at least %d characters", minTokenLength)
+	}
+	return token, nil
 }

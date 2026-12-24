@@ -194,6 +194,15 @@ listener: `BACKEND_READONLY_HOST` (port `BACKEND_READONLY_PORT`, default
 Docker's bridge (`docker0`, often `172.17.0.1`) containers reach it through
 `host.docker.internal`; other machines reach it only if that bridge is routed
 to them.
+
+To let such a tool disconnect clients too, set `BACKEND_API_TOKEN` (at least 16
+characters, for example from `openssl rand -hex 32`) or name a file with
+`BACKEND_API_TOKEN_FILE`. The second listener then also serves
+`POST /api/clients/{mac}/disconnect` for requests with
+`Authorization: Bearer <token>`. The client list there still needs no token, and
+the main listener does not change. A disconnected client may reconnect at once:
+it is not blocked.
+
 If either address cannot be bound (for example the bridge is not up yet), the
 backend exits; `restart: unless-stopped` starts it again.
 
@@ -274,6 +283,7 @@ This ensures maximum coverage even if some methods fail.
 
 - `GET /` - Main dashboard UI
 - `GET /api/clients` - Get all clients (JSON)
+- `POST /api/clients/{mac}/disconnect` - Disconnect a client; on the second listener only with `BACKEND_API_TOKEN`
 
 ### WebSocket
 
